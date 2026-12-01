@@ -588,11 +588,12 @@ def _print_diff_matrix(label_a, label_b, x_vals, y_vals, Ma, Mb):
         crit = abs(float(pass_crit_var.get()))
     except Exception:
         crit = None
-    flags = _flag_outliers(Ma, Mb, pct, x_vals, y_vals, crit=crit)
-    if flags:
-        print(f"\n-- Outlier flags --")
-        for f in flags:
-            print(f)
+    if show_outlier_flags_var.get():
+        flags = _flag_outliers(Ma, Mb, pct, x_vals, y_vals, crit=crit)
+        if flags:
+            print(f"\n-- Outlier flags --")
+            for f in flags:
+                print(f)
     print('=' * 78)
 
 
@@ -677,6 +678,7 @@ diff_lim_var = tk.StringVar(master=root, value='6')   # ± y-axis / colorbar lim
 pass_crit_var = tk.StringVar(master=root, value='2')  # ± pass criteria for % diff (cells with |diff| > this fail)
 trs483_a_var  = tk.BooleanVar(master=root, value=False)        # apply TRS-483 corrections to group A
 trs483_b_var  = tk.BooleanVar(master=root, value=False)        # apply TRS-483 corrections to group B
+show_outlier_flags_var = tk.BooleanVar(master=root, value=True)  # print outlier flag section in reports/console
 trs483_method_var = tk.StringVar(master=root, value='eq_square')  # 'eq_square' or 'sterling'
 
 # Stat overlay flags (apply when ≥2 traces exist)
@@ -1903,11 +1905,12 @@ def _add_matrix_text_page(pdf, Ma, Mb, pct, x_vals, y_vals, label_a, label_b,
             sections.append(_mat_df(mat).to_string(
                 float_format=lambda v, f=fmt: f"{v:{f}}"))
         sections.append("")
-    flags = _flag_outliers(Ma, Mb, pct, x_vals, y_vals, crit=crit)
-    if flags:
-        sections.append("-- Outlier flags --")
-        sections.extend(flags)
-        sections.append("")
+    if show_outlier_flags_var.get():
+        flags = _flag_outliers(Ma, Mb, pct, x_vals, y_vals, crit=crit)
+        if flags:
+            sections.append("-- Outlier flags --")
+            sections.extend(flags)
+            sections.append("")
     text = "\n".join(sections)
     fig_t = plt.figure(figsize=(11, 14))
     fig_t.text(0.02, 0.98, text, family='monospace', fontsize=8, va='top')
@@ -2103,18 +2106,19 @@ def _save_all_energy_report():
                 sum_lines.append(f"{'Overall':<8}  {overall:>7.1f}%  {tot_pass:>6d}/{tot_total:<6d}")
 
             # Collect all outlier flags across energies
-            all_flags = []
-            for entry in per_energy:
-                energy, _, _, _, _, x_v, y_v, Ma, Mb, pct_e, _ = entry
-                if x_v is None or Ma is None:
-                    continue
-                flags = _flag_outliers(Ma, Mb, pct_e, x_v, y_v, crit=crit)
-                for f in flags:
-                    all_flags.append(f"[{energy}]{f}")
-            if all_flags:
-                sum_lines.append("")
-                sum_lines.append("Outlier flags:")
-                sum_lines.extend(all_flags)
+            if show_outlier_flags_var.get():
+                all_flags = []
+                for entry in per_energy:
+                    energy, _, _, _, _, x_v, y_v, Ma, Mb, pct_e, _ = entry
+                    if x_v is None or Ma is None:
+                        continue
+                    flags = _flag_outliers(Ma, Mb, pct_e, x_v, y_v, crit=crit)
+                    for f in flags:
+                        all_flags.append(f"[{energy}]{f}")
+                if all_flags:
+                    sum_lines.append("")
+                    sum_lines.append("Outlier flags:")
+                    sum_lines.extend(all_flags)
 
             sum_text = "\n".join(sum_lines)
             print("\n" + sum_text)
@@ -2399,6 +2403,7 @@ ttk.Label(cmp_frame, text="Diff range ±%:").pack(side='left', padx=(12, 2))
 ttk.Entry(cmp_frame, textvariable=diff_lim_var, width=5).pack(side='left')
 ttk.Label(cmp_frame, text="Pass criteria ±%:").pack(side='left', padx=(12, 2))
 ttk.Entry(cmp_frame, textvariable=pass_crit_var, width=5).pack(side='left')
+ttk.Checkbutton(cmp_frame, text="Outlier flags", variable=show_outlier_flags_var).pack(side='left', padx=(12, 2))
 ttk.Button(cmp_frame, text="Plot", command=_plot).pack(side='right', padx=4)
 ttk.Button(cmp_frame, text="Save Report…",        command=_save_report           ).pack(side='right', padx=4)
 ttk.Button(cmp_frame, text="Save All-Energy…",   command=_save_all_energy_report).pack(side='right', padx=4)

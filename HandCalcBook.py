@@ -872,6 +872,40 @@ def _write_derivation_sheet(wb, log_cb, pdd_ref=None, effective_pion=None):
     log_cb("  Derivation sheet: done")
 
 
+def _append_to_data_sheet(wb, energy, pdd_90, pdd_100, tmr, scp, oar_df):
+    """Write machine-readable data for this energy into the hidden _Data sheet."""
+    if '_Data' not in wb.sheetnames:
+        ws = wb.create_sheet(title='_Data')
+        ws.append(['Type', 'Energy', 'Param1', 'Param2', 'Value'])
+        ws.sheet_state = 'hidden'
+    else:
+        ws = wb['_Data']
+
+    dmax  = DMAX_CM.get(energy, 1.5)
+    dr90  = DR_90_10_VAL.get(energy)
+    dr100 = DR_100_10_VAL.get(energy)
+    cf    = round((100.0 + dmax) ** 2 / 100.0 ** 2, 6)
+
+    for key, val in [('dmax', dmax), ('DR_90_10', dr90), ('DR_100_10', dr100), ('CF', cf)]:
+        ws.append(['CONST', energy, key, None, val])
+
+    if scp is not None:
+        for fs_val in scp.index:
+            ws.append(['SCP', energy, float(fs_val), None, float(scp[fs_val])])
+
+    for tag, df_obj in [('PDD90', pdd_90), ('PDD100', pdd_100), ('TMR', tmr)]:
+        if df_obj is None:
+            continue
+        for depth in df_obj.index:
+            for fs_val in df_obj.columns:
+                ws.append([tag, energy, float(fs_val), float(depth), float(df_obj.loc[depth, fs_val])])
+
+    if oar_df is not None:
+        for r_val in oar_df.index:
+            for dep_val in oar_df.columns:
+                ws.append(['OAR', energy, float(r_val), float(dep_val), float(oar_df.loc[r_val, dep_val])])
+
+
 def _build_energy_sheet(wb, energy, data_tabs, of_df, log_cb):
     ws = wb.create_sheet(title=energy)
 
@@ -902,6 +936,7 @@ def _build_energy_sheet(wb, energy, data_tabs, of_df, log_cb):
     row = _write_tmr_block(ws, tmr, row)
     row = _write_oar_block(ws, oar_df, largest_fs, row)
     _write_mu_formulas(ws, energy, row)
+    _append_to_data_sheet(wb, energy, pdd_90, pdd_100, tmr, scp, oar_df)
 
     # --- Column widths ---
     ws.column_dimensions['A'].width = 14

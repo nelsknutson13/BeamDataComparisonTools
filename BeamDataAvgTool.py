@@ -1199,6 +1199,595 @@ def make_avg():
     print(f"Average calculation completed! (min datasets = {min_n})")
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# OF Data (Output Factor) averaging
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_of_df         = None   # loaded long-format OF DataFrame
+of_avg_global  = {}     # {(fs_x, fs_y): avg_scp}
+of_std_global  = {}     # {(fs_x, fs_y): std_scp}
+_of_raw_global = {}     # {(fs_x, fs_y): {sn_label: scp}}
+
+
+def select_of_file():
+    global _of_df
+    p = filedialog.askopenfilename(
+        title="Select OF Data File",
+        filetypes=[("Excel Files", "*.xlsx"), ("All files", "*.*")]
+    )
+    if not p:
+        return
+    of_file_entry.delete(0, tk.END)
+    of_file_entry.insert(0, p)
+    try:
+        wb = pd.read_excel(p, sheet_name=None)
+        frames = []
+        for sn, df in wb.items():
+            df = df.copy()
+            df.columns = [str(c).strip() for c in df.columns]
+            if 'SN' not in df.columns:
+                df['SN'] = sn
+            frames.append(df)
+        combined = pd.concat(frames, ignore_index=True)
+        combined.columns = [str(c).strip() for c in combined.columns]
+        req = {'FS_X', 'FS_Y', 'Scp'}
+        missing = req - set(combined.columns)
+        if missing:
+            print(f"OF file missing required columns: {missing}")
+            return
+        _of_df = combined
+        populate_of_filters()
+        print(f"OF data loaded: {len(_of_df)} rows, {_of_df['SN'].nunique()} SNs")
+    except Exception as e:
+        print(f"Error loading OF file: {e}")
+
+
+def populate_of_filters():
+    if _of_df is None:
+        return
+    df = _of_df
+
+    def _update_combo(var, combo, col, default_first=True):
+        if col in df.columns:
+            vals = sorted(df[col].dropna().unique(), key=str)
+            combo['values'] = [str(v) for v in vals]
+            if vals and default_first:
+                var.set(str(vals[0]))
+        else:
+            combo['values'] = []
+            var.set('')
+
+    _update_combo(of_energy_var,   of_energy_combo,   'Energy')
+    _update_combo(of_ssd_var,      of_ssd_combo,      'SSD')
+    _update_combo(of_depth_var,    of_depth_combo,     'Depth')
+    # Detector defaults to (All) — different SNs often use different detectors
+    if 'Detector' in df.columns:
+        dets = sorted(df['Detector'].dropna().unique(), key=str)
+        of_detector_combo['values'] = ['(All)'] + [str(v) for v in dets]
+    else:
+        of_detector_combo['values'] = ['(All)']
+    of_detector_var.set('(All)')
+
+    sn_vals = sorted(_of_df['SN'].dropna().unique(), key=str)
+    of_sn_listbox.delete(0, tk.END)
+    for sn in sn_vals:
+        of_sn_listbox.insert(tk.END, str(sn))
+    of_sn_listbox.selection_set(0, tk.END)
+
+    # FS_X and FS_Y listboxes — populate from full dataset (before FS filtering)
+    # Select preferred field sizes by default; deselect any others
+    for col, lb in [('FS_X', of_fsx_listbox), ('FS_Y', of_fsy_listbox)]:
+        if col in _of_df.columns:
+            vals = sorted(_of_df[col].dropna().unique())
+            lb.delete(0, tk.END)
+            for i, v in enumerate(vals):
+                lb.insert(tk.END, _fmt_fs(v))
+                if float(v) in _OF_DEFAULT_FS:
+                    lb.selection_set(i)
+
+    # Detector exclusion listbox — all available detectors, none pre-selected
+    of_excl_det_listbox.delete(0, tk.END)
+    if 'Detector' in _of_df.columns:
+        for det in sorted(_of_df['Detector'].dropna().unique(), key=str):
+            of_excl_det_listbox.insert(tk.END, str(det))
+    # leave all deselected by default (no exclusion)
+
+    _update_of_fixed_combo()
+
+
+_OF_DEFAULT_FS = {1.5, 3.0, 4.5, 6.0, 7.5, 9.0, 10.5, 12.0, 15.0, 20.0, 24.0, 30.0, 34.0, 40.0}
+
+
+def _fmt_fs(v):
+    """Format a field-size float consistently (no trailing zeros)."""
+    f = float(v)
+    return f"{f:.4g}"
+
+
+def _get_of_filtered():
+    if _of_df is None:
+        return None
+    df = _of_df.copy()
+    for col, var in [('Energy',   of_energy_var),
+                     ('SSD',      of_ssd_var),
+                     ('Depth',    of_depth_var)]:
+        val = var.get().strip()
+        if val and col in df.columns:
+            df = df[df[col].astype(str).str.strip() == val]
+    # Detector is optional — "(All)" or blank means no filter
+    det_val = of_detector_var.get().strip()
+    if det_val and det_val != '(All)' and 'Detector' in df.columns:
+        df = df[df['Detector'].astype(str).str.strip() == det_val]
+    # FS_X filter — only if listbox exists and has a selection
+    sel_fsx = [of_fsx_listbox.get(i) for i in of_fsx_listbox.curselection()]
+    if sel_fsx and len(sel_fsx) < of_fsx_listbox.size():
+        sel_fsx_f = {float(v) for v in sel_fsx}
+        df = df[df['FS_X'].astype(float).isin(sel_fsx_f)]
+    # FS_Y filter
+    sel_fsy = [of_fsy_listbox.get(i) for i in of_fsy_listbox.curselection()]
+    if sel_fsy and len(sel_fsy) < of_fsy_listbox.size():
+        sel_fsy_f = {float(v) for v in sel_fsy}
+        df = df[df['FS_Y'].astype(float).isin(sel_fsy_f)]
+    # Detector exclusion for small fields — exclude selected detectors when
+    # min(FS_X, FS_Y) < threshold
+    excl_dets = [of_excl_det_listbox.get(i) for i in of_excl_det_listbox.curselection()]
+    if excl_dets and 'Detector' in df.columns:
+        try:
+            thresh = float(of_excl_thresh_var.get())
+        except ValueError:
+            thresh = 3.0
+        fs_min      = df[['FS_X', 'FS_Y']].astype(float).min(axis=1)
+        is_small    = fs_min < thresh
+        is_excl_det = df['Detector'].astype(str).isin(excl_dets)
+        df = df[~(is_small & is_excl_det)]
+    return df
+
+
+def _update_of_fixed_combo(*_):
+    df = _get_of_filtered()
+    view = of_view_var.get()
+    if df is None or df.empty:
+        of_fixed_combo['values'] = []
+        return
+    if view.startswith('Row'):
+        vals = sorted(df['FS_Y'].dropna().unique())
+    elif view.startswith('Col'):
+        vals = sorted(df['FS_X'].dropna().unique())
+    else:
+        of_fixed_combo['values'] = []
+        return
+    str_vals = [_fmt_fs(v) for v in vals]
+    of_fixed_combo['values'] = str_vals
+    if str_vals:
+        of_fixed_var.set(str_vals[0])
+
+
+def make_of_avg():
+    global of_avg_global, of_std_global, _of_raw_global
+    df = _get_of_filtered()
+    if df is None or df.empty:
+        print("No OF data after filtering. Check filters.")
+        return
+
+    selected_sns = [of_sn_listbox.get(i) for i in of_sn_listbox.curselection()]
+    if not selected_sns:
+        print("No SNs selected for OF averaging.")
+        return
+
+    df = df[df['SN'].astype(str).isin(selected_sns)].copy()
+    if df.empty:
+        print("No data for selected SNs.")
+        return
+
+    min_n_str = of_min_sn_var.get()
+    min_n = len(selected_sns) if min_n_str == 'All' else max(1, int(min_n_str))
+
+    grouped = df.groupby(['FS_X', 'FS_Y', 'SN'])['Scp'].mean().reset_index()
+
+    of_avg_global  = {}
+    of_std_global  = {}
+    _of_raw_global = {}
+
+    n_skipped = 0
+    for (fs_x, fs_y), grp in grouped.groupby(['FS_X', 'FS_Y']):
+        key     = (float(fs_x), float(fs_y))
+        sn_dict = {str(row['SN']): float(row['Scp']) for _, row in grp.iterrows()}
+        # always store raw so the plot can show individual SNs
+        _of_raw_global[key] = sn_dict
+        vals = np.array(list(sn_dict.values()))
+        if len(vals) < min_n:
+            n_skipped += 1
+            continue  # excluded from avg line, but raw points still plotted
+        of_avg_global[key]  = float(np.mean(vals))
+        of_std_global[key]  = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+
+    skip_msg = f", {n_skipped} skipped (< {min_n} SNs)" if n_skipped else ""
+    print(f"OF average computed: {len(of_avg_global)} avg points{skip_msg}, "
+          f"{len(selected_sns)} SNs selected")
+
+
+def _add_hover(fig, ax, points):
+    """Attach a motion-notify tooltip to ax showing per-point metadata."""
+    if not points:
+        return
+    annot = ax.annotate(
+        "", xy=(0, 0), xytext=(14, 14), textcoords="offset points",
+        bbox=dict(boxstyle="round,pad=0.4", fc="lightyellow", ec="#888888", alpha=0.95),
+        fontsize=9, zorder=20
+    )
+    annot.set_visible(False)
+    pt_x = np.array([p['x'] for p in points], dtype=float)
+    pt_y = np.array([p['y'] for p in points], dtype=float)
+
+    def _on_move(event):
+        if event.inaxes is not ax:
+            if annot.get_visible():
+                annot.set_visible(False)
+                fig.canvas.draw_idle()
+            return
+        disp = ax.transData.transform(np.column_stack([pt_x, pt_y]))
+        ev   = np.array([event.x, event.y])
+        dist = np.linalg.norm(disp - ev, axis=1)
+        idx  = int(np.argmin(dist))
+        if dist[idx] < 15:
+            p = points[idx]
+            lines = [
+                f"SN:       {p['sn']}",
+                f"FS_X:    {_fmt_fs(p['fsx'])} cm",
+                f"FS_Y:    {_fmt_fs(p['fsy'])} cm",
+            ]
+            if p.get('det'):
+                lines.append(f"Detector: {p['det']}")
+            lines.append(f"Scp:      {p['scp']:.4f}")
+            annot.set_text("\n".join(lines))
+            annot.xy = (p['x'], p['y'])
+            annot.set_visible(True)
+        else:
+            annot.set_visible(False)
+        fig.canvas.draw_idle()
+
+    fig.canvas.mpl_connect('motion_notify_event', _on_move)
+
+
+def plot_of():
+    if _of_df is None:
+        print("No OF data loaded.")
+        return
+    df = _get_of_filtered()
+    if df is None or df.empty:
+        print("No OF data after filtering.")
+        return
+
+    selected_sns = [of_sn_listbox.get(i) for i in of_sn_listbox.curselection()]
+    if not selected_sns:
+        print("No SNs selected.")
+        return
+    df = df[df['SN'].astype(str).isin(selected_sns)].copy()
+
+    # Build detector lookup: (sn, fsx, fsy) → detector string
+    det_lookup = {}
+    if 'Detector' in df.columns:
+        det_grp = df.groupby(['SN', 'FS_X', 'FS_Y'])['Detector'].agg(
+            lambda x: str(x.mode().iloc[0]) if len(x) > 0 else ''
+        ).reset_index()
+        for _, row in det_grp.iterrows():
+            det_lookup[(str(row['SN']), float(row['FS_X']), float(row['FS_Y']))] = row['Detector']
+
+    view = of_view_var.get()
+
+    try:
+        tol_pct = float(dose_entry.get())
+    except ValueError:
+        tol_pct = 1.0
+    try:
+        ms = float(marker_size_entry.get())
+    except ValueError:
+        ms = 5
+    try:
+        fs_txt = int(font_size_entry.get())
+    except ValueError:
+        fs_txt = 14
+    try:
+        sd_mult = float(sd_mult_entry.get())
+    except ValueError:
+        sd_mult = 2.0
+
+    show_tol = show_band_var.get()
+    show_sd  = show_sd_var.get()
+
+    energy   = of_energy_var.get()
+    ssd      = of_ssd_var.get()
+    depth    = of_depth_var.get()
+    detector = of_detector_var.get()
+    det_lbl  = '' if detector in ('(All)', '') else f'  {detector}'
+    title_prefix = f"{energy}  SSD={ssd} cm  d={depth} cm{det_lbl}"
+
+    min_n_str = of_min_sn_var.get()
+    min_n = len(selected_sns) if min_n_str == 'All' else max(1, int(min_n_str))
+
+    cmap      = plt.cm.tab10
+    sn_colors = {sn: cmap(i % 10) for i, sn in enumerate(selected_sns)}
+
+    def _build_1d(x_col, y_col, x_filter_col=None, x_filter_val=None):
+        """
+        Group the filtered df by (x_col, SN), optionally fixing one axis.
+        Returns (all_x, avg_x, avg_y, std_y, raw_by_x) where avg_x/y only
+        include points with >= min_n SNs; raw_by_x covers all x values.
+        """
+        sub = df.copy()
+        if x_filter_col is not None and x_filter_val is not None:
+            sub = sub[np.abs(sub[x_filter_col].astype(float) - x_filter_val) < 0.01]
+        if sub.empty:
+            return None
+        grp = sub.groupby([y_col, 'SN'])['Scp'].mean().reset_index()
+        all_x   = sorted(grp[y_col].unique())
+        avg_x, avg_y, std_y, raw_by_x = [], [], [], {}
+        for x in all_x:
+            sg   = grp[grp[y_col] == x]
+            vals = sg['Scp'].values
+            raw_by_x[x] = dict(zip(sg['SN'].astype(str), sg['Scp']))
+            if len(vals) >= min_n:
+                avg_x.append(x)
+                avg_y.append(float(np.mean(vals)))
+                std_y.append(float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0)
+        return all_x, avg_x, avg_y, std_y, raw_by_x
+
+    def _plot_1d(ax, all_x, avg_x, avg_y, std_y, raw_by_x, xlabel, title,
+                 fsx_fn=None, fsy_fn=None):
+        """
+        fsx_fn(x), fsy_fn(x): map the plot x-axis value back to real FS_X / FS_Y
+        for the hover tooltip. Default: identity (diagonal view).
+        Returns list of hover-point dicts.
+        """
+        if fsx_fn is None: fsx_fn = lambda x: x
+        if fsy_fn is None: fsy_fn = lambda x: x
+        hover_pts = []
+
+        for sn in selected_sns:
+            xs_sn, ys_sn = [], []
+            for x in all_x:
+                v = raw_by_x.get(x, {}).get(sn)
+                if v is not None:
+                    xs_sn.append(x)
+                    ys_sn.append(v)
+                    fsx_v = fsx_fn(x)
+                    fsy_v = fsy_fn(x)
+                    hover_pts.append({
+                        'x': x, 'y': v, 'sn': sn,
+                        'fsx': fsx_v, 'fsy': fsy_v,
+                        'det': det_lookup.get((sn, fsx_v, fsy_v), ''),
+                        'scp': v,
+                    })
+            if xs_sn:
+                ax.scatter(xs_sn, ys_sn, s=ms**2, color=sn_colors[sn],
+                           alpha=0.7, label=sn, zorder=3)
+
+        # avg line — only points meeting min-N
+        if avg_x:
+            ax.plot(avg_x, avg_y, 'k-', lw=2, label=f'Average (N≥{min_n})', zorder=4)
+            if show_tol:
+                upper = np.array(avg_y) * (1 + tol_pct / 100)
+                lower = np.array(avg_y) * (1 - tol_pct / 100)
+                ax.fill_between(avg_x, lower, upper, color='green',
+                                alpha=0.15, label=f'±{tol_pct:.1f}%')
+            if show_sd and std_y is not None:
+                upper_sd = np.array(avg_y) + sd_mult * np.array(std_y)
+                lower_sd = np.array(avg_y) - sd_mult * np.array(std_y)
+                ax.fill_between(avg_x, lower_sd, upper_sd, color='blue',
+                                alpha=0.15, label=f'±{sd_mult:.2g}σ')
+
+        ax.set_xlabel(xlabel, fontsize=fs_txt)
+        ax.set_ylabel('Scp', fontsize=fs_txt)
+        ax.set_title(title, fontsize=fs_txt)
+        ax.legend(fontsize=max(fs_txt - 4, 8))
+        ax.grid(True, alpha=0.3)
+        ax.tick_params(labelsize=fs_txt - 2)
+
+        # --- OF inset ---
+        try:
+            _of_show = show_of_inset_var.get()
+        except Exception:
+            _of_show = False
+        if _of_show:
+            try:
+                ix1 = float(of_inset_xmin.get())
+                ix2 = float(of_inset_xmax.get())
+            except ValueError:
+                ix1 = ix2 = None
+            if ix1 is not None and ix2 is not None and ix1 < ix2:
+                bounds = list(_INSET_POSITIONS.get(of_inset_pos_var.get(),
+                                                    [0.60, 0.42, 0.37, 0.52]))
+                try:
+                    bounds = [float(of_inset_x0.get()), float(of_inset_y0.get()),
+                              float(of_inset_w.get()),  float(of_inset_h.get())]
+                except ValueError:
+                    pass
+                iax = ax.inset_axes(bounds)
+                for sn in selected_sns:
+                    xs_i = [x for x in all_x
+                            if raw_by_x.get(x, {}).get(sn) is not None
+                            and ix1 <= x <= ix2]
+                    ys_i = [raw_by_x[x][sn] for x in xs_i]
+                    if xs_i:
+                        iax.scatter(xs_i, ys_i, s=ms**2, color=sn_colors[sn],
+                                    alpha=0.7, zorder=3)
+                avg_in = [(x, y, s) for x, y, s in zip(avg_x, avg_y, std_y)
+                          if ix1 <= x <= ix2]
+                if avg_in:
+                    ax_i, ay_i, as_i = zip(*avg_in)
+                    iax.plot(ax_i, ay_i, 'k-', lw=2, zorder=4)
+                    if show_tol:
+                        upper = np.array(ay_i) * (1 + tol_pct / 100)
+                        lower = np.array(ay_i) * (1 - tol_pct / 100)
+                        iax.fill_between(ax_i, lower, upper, color='green', alpha=0.15)
+                    if show_sd:
+                        upper_sd = np.array(ay_i) + sd_mult * np.array(as_i)
+                        lower_sd = np.array(ay_i) - sd_mult * np.array(as_i)
+                        iax.fill_between(ax_i, lower_sd, upper_sd, color='blue', alpha=0.15)
+                iax.set_xlim(ix1, ix2)
+                try:
+                    iy1 = float(of_inset_ymin.get())
+                    iy2 = float(of_inset_ymax.get())
+                    if iy1 < iy2:
+                        iax.set_ylim(iy1, iy2)
+                except ValueError:
+                    pass
+                iax.tick_params(labelsize=max(fs_txt - 4, 7))
+                iax.grid(True, alpha=0.3)
+                ax.indicate_inset_zoom(iax, edgecolor='gray')
+
+        return hover_pts
+
+    if view == 'Diagonal':
+        sq = df[np.abs(df['FS_X'].astype(float) - df['FS_Y'].astype(float)) < 0.01].copy()
+        if sq.empty:
+            print("No symmetric square fields (FS_X ≈ FS_Y) for Diagonal view.")
+            return
+        sq['_FS'] = sq['FS_X'].astype(float)
+        grp = sq.groupby(['_FS', 'SN'])['Scp'].mean().reset_index()
+        all_x, avg_x, avg_y, std_y, raw_by_x = [], [], [], [], {}
+        for fs in sorted(grp['_FS'].unique()):
+            sg   = grp[grp['_FS'] == fs]
+            vals = sg['Scp'].values
+            all_x.append(fs)
+            raw_by_x[fs] = dict(zip(sg['SN'].astype(str), sg['Scp']))
+            if len(vals) >= min_n:
+                avg_x.append(fs)
+                avg_y.append(float(np.mean(vals)))
+                std_y.append(float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0)
+        fig, ax = plt.subplots(figsize=(8, 6))
+        hover_pts = _plot_1d(ax, all_x, avg_x, avg_y, std_y, raw_by_x,
+                             'Field Size (cm)',
+                             f'Scp — Diagonal (Square Fields)\n{title_prefix}',
+                             fsx_fn=lambda x: x, fsy_fn=lambda x: x)
+        _add_hover(fig, ax, hover_pts)
+        fig.tight_layout()
+        plt.show()
+
+    elif view.startswith('Row'):
+        try:
+            fixed_fsy = float(of_fixed_var.get())
+        except ValueError:
+            print("Select a valid FS_Y value.")
+            return
+        result = _build_1d('FS_X', 'FS_X', 'FS_Y', fixed_fsy)
+        if result is None:
+            print(f"No data for FS_Y = {fixed_fsy}")
+            return
+        all_x, avg_x, avg_y, std_y, raw_by_x = result
+        fig, ax = plt.subplots(figsize=(8, 6))
+        hover_pts = _plot_1d(ax, all_x, avg_x, avg_y, std_y, raw_by_x,
+                             'FS_X (cm)',
+                             f'Scp — Row (FS_Y = {fixed_fsy} cm)\n{title_prefix}',
+                             fsx_fn=lambda x: x,
+                             fsy_fn=lambda x, _fsy=fixed_fsy: _fsy)
+        _add_hover(fig, ax, hover_pts)
+        fig.tight_layout()
+        plt.show()
+
+    elif view.startswith('Col'):
+        try:
+            fixed_fsx = float(of_fixed_var.get())
+        except ValueError:
+            print("Select a valid FS_X value.")
+            return
+        result = _build_1d('FS_Y', 'FS_Y', 'FS_X', fixed_fsx)
+        if result is None:
+            print(f"No data for FS_X = {fixed_fsx}")
+            return
+        all_x, avg_x, avg_y, std_y, raw_by_x = result
+        fig, ax = plt.subplots(figsize=(8, 6))
+        hover_pts = _plot_1d(ax, all_x, avg_x, avg_y, std_y, raw_by_x,
+                             'FS_Y (cm)',
+                             f'Scp — Col (FS_X = {fixed_fsx} cm)\n{title_prefix}',
+                             fsx_fn=lambda x, _fsx=fixed_fsx: _fsx,
+                             fsy_fn=lambda x: x)
+        _add_hover(fig, ax, hover_pts)
+        fig.tight_layout()
+        plt.show()
+
+    elif view == '3D':
+        from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+        from scipy.interpolate import griddata
+
+        grp = df.groupby(['FS_X', 'FS_Y', 'SN'])['Scp'].mean().reset_index()
+
+        # avg only where >= min_n SNs
+        cnt_grp = grp.groupby(['FS_X', 'FS_Y'])['Scp']
+        avg_grp = cnt_grp.filter(lambda g: len(g) >= min_n)
+        avg_grp = grp[grp.index.isin(avg_grp.index)].groupby(
+            ['FS_X', 'FS_Y'])['Scp'].mean().reset_index()
+
+        fig = plt.figure(figsize=(10, 7))
+        ax  = fig.add_subplot(111, projection='3d')
+
+        # 3D scatter with pick-event tooltip
+        scatter_meta = {}   # artist → list of point dicts
+        for sn in selected_sns:
+            sub = grp[grp['SN'].astype(str) == sn]
+            if not sub.empty:
+                sc = ax.scatter(sub['FS_X'], sub['FS_Y'], sub['Scp'],
+                                s=ms**2, color=sn_colors[sn], alpha=0.7,
+                                label=sn, picker=True)
+                pts = []
+                for _, row in sub.iterrows():
+                    fsx_v = float(row['FS_X'])
+                    fsy_v = float(row['FS_Y'])
+                    pts.append({
+                        'sn': sn, 'fsx': fsx_v, 'fsy': fsy_v,
+                        'det': det_lookup.get((sn, fsx_v, fsy_v), ''),
+                        'scp': float(row['Scp']),
+                    })
+                scatter_meta[sc] = pts
+
+        if not avg_grp.empty:
+            xs = avg_grp['FS_X'].values.astype(float)
+            ys = avg_grp['FS_Y'].values.astype(float)
+            zs = avg_grp['Scp'].values.astype(float)
+            try:
+                xi = np.linspace(xs.min(), xs.max(), 40)
+                yi = np.linspace(ys.min(), ys.max(), 40)
+                Xi, Yi = np.meshgrid(xi, yi)
+                Zi = griddata((xs, ys), zs, (Xi, Yi), method='linear')
+                ax.plot_surface(Xi, Yi, Zi, alpha=0.4, color='gray', linewidth=0,
+                                label=f'Avg surface (N≥{min_n})')
+            except Exception:
+                ax.scatter(xs, ys, zs, s=(ms + 2)**2, color='black',
+                           marker='D', label=f'Average (N≥{min_n})', zorder=5)
+
+        ax.set_xlabel('FS_X (cm)', fontsize=fs_txt - 2)
+        ax.set_ylabel('FS_Y (cm)', fontsize=fs_txt - 2)
+        ax.set_zlabel('Scp',       fontsize=fs_txt - 2)
+        ax.set_title(f'Scp 3D Surface\n{title_prefix}', fontsize=fs_txt)
+        ax.legend(fontsize=max(fs_txt - 4, 8))
+
+        # Tooltip text shown in axis corner on click/pick
+        tip_txt = ax.text2D(0.02, 0.97, '', transform=ax.transAxes, fontsize=9,
+                            verticalalignment='top',
+                            bbox=dict(boxstyle='round,pad=0.4',
+                                      fc='lightyellow', ec='#888888', alpha=0.95))
+
+        def _on_pick_3d(event):
+            sc = event.artist
+            if sc not in scatter_meta:
+                return
+            idx = event.ind[0]
+            p   = scatter_meta[sc][idx]
+            lines = [
+                f"SN:       {p['sn']}",
+                f"FS_X:    {_fmt_fs(p['fsx'])} cm",
+                f"FS_Y:    {_fmt_fs(p['fsy'])} cm",
+            ]
+            if p.get('det'):
+                lines.append(f"Detector: {p['det']}")
+            lines.append(f"Scp:      {p['scp']:.4f}")
+            tip_txt.set_text("\n".join(lines))
+            fig.canvas.draw_idle()
+
+        fig.canvas.mpl_connect('pick_event', _on_pick_3d)
+        fig.tight_layout()
+        plt.show()
+
 
 # Initialize main window
 root = tk.Tk()
@@ -1287,6 +1876,121 @@ def toggle_depth():
 
 depth_toggle_btn = ttk.Button(data_selection_frame, text="Select All", command=toggle_depth)
 depth_toggle_btn.grid(row=2, column=2, pady=2)
+
+
+# ── OF Data section ───────────────────────────────────────────────────────────
+of_frame = ttk.LabelFrame(root, text="OF Data (Output Factors)", padding="8")
+of_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 6))
+
+# Row 0: file picker
+ttk.Label(of_frame, text="File:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+of_file_entry = ttk.Entry(of_frame, width=52)
+of_file_entry.grid(row=0, column=1, columnspan=6, padx=4, sticky="ew")
+ttk.Button(of_frame, text="Browse", command=select_of_file).grid(row=0, column=7, padx=(4, 0))
+
+# Row 1: filter combos
+ttk.Label(of_frame, text="Energy:").grid(row=1, column=0, sticky="w", padx=(0, 2), pady=(4, 0))
+of_energy_var   = tk.StringVar()
+of_energy_combo = ttk.Combobox(of_frame, textvariable=of_energy_var, width=8, state="readonly")
+of_energy_combo.grid(row=1, column=1, sticky="w", padx=(0, 10), pady=(4, 0))
+of_energy_combo.bind("<<ComboboxSelected>>", _update_of_fixed_combo)
+
+ttk.Label(of_frame, text="SSD:").grid(row=1, column=2, sticky="w", padx=(0, 2), pady=(4, 0))
+of_ssd_var   = tk.StringVar()
+of_ssd_combo = ttk.Combobox(of_frame, textvariable=of_ssd_var, width=8, state="readonly")
+of_ssd_combo.grid(row=1, column=3, sticky="w", padx=(0, 10), pady=(4, 0))
+of_ssd_combo.bind("<<ComboboxSelected>>", _update_of_fixed_combo)
+
+ttk.Label(of_frame, text="Depth:").grid(row=1, column=4, sticky="w", padx=(0, 2), pady=(4, 0))
+of_depth_var   = tk.StringVar()
+of_depth_combo = ttk.Combobox(of_frame, textvariable=of_depth_var, width=8, state="readonly")
+of_depth_combo.grid(row=1, column=5, sticky="w", padx=(0, 10), pady=(4, 0))
+of_depth_combo.bind("<<ComboboxSelected>>", _update_of_fixed_combo)
+
+ttk.Label(of_frame, text="Detector:").grid(row=1, column=6, sticky="w", padx=(0, 2), pady=(4, 0))
+of_detector_var   = tk.StringVar()
+of_detector_combo = ttk.Combobox(of_frame, textvariable=of_detector_var, width=12, state="readonly")
+of_detector_combo.grid(row=1, column=7, sticky="w", padx=(0, 0), pady=(4, 0))
+of_detector_combo.bind("<<ComboboxSelected>>", _update_of_fixed_combo)
+
+# Row 2: detector exclusion for small fields
+of_excl_frame = ttk.Frame(of_frame)
+of_excl_frame.grid(row=2, column=0, columnspan=8, sticky="w", pady=(6, 0))
+
+ttk.Label(of_excl_frame, text="Excl. detectors for FS <").grid(row=0, column=0, sticky="w", padx=(0, 4))
+of_excl_thresh_var = tk.StringVar(value="3.0")
+ttk.Entry(of_excl_frame, textvariable=of_excl_thresh_var, width=5).grid(row=0, column=1, sticky="w", padx=(0, 4))
+ttk.Label(of_excl_frame, text="cm (min of FS_X, FS_Y):").grid(row=0, column=2, sticky="w", padx=(0, 8))
+of_excl_det_listbox = tk.Listbox(of_excl_frame, selectmode="multiple", width=22, height=3, exportselection=0)
+of_excl_det_listbox.grid(row=0, column=3, padx=(0, 8), sticky="w")
+ttk.Label(of_excl_frame, text="(none selected = no exclusion)").grid(row=0, column=4, sticky="w")
+
+# Rows 3-4: three selection listboxes — SNs, FS_X, FS_Y
+def _make_lb_section(parent, row, col, label, width=16, height=4):
+    ttk.Label(parent, text=label).grid(row=row, column=col, sticky="w", padx=(0, 2), pady=(4, 0))
+    lb = tk.Listbox(parent, selectmode="multiple", width=width, height=height, exportselection=0)
+    lb.grid(row=row, column=col + 1, padx=4, pady=(4, 0), sticky="w")
+    return lb
+
+of_sn_listbox  = _make_lb_section(of_frame, 3, 0, "SNs:",  width=22)
+of_fsx_listbox = _make_lb_section(of_frame, 3, 2, "FS_X:", width=10)
+of_fsy_listbox = _make_lb_section(of_frame, 3, 4, "FS_Y:", width=10)
+
+def _make_toggle(lb, btn_ref, row, col):
+    def _toggle():
+        if lb.curselection() == tuple(range(lb.size())):
+            lb.selection_clear(0, tk.END)
+            btn_ref[0].config(text="Select All")
+        else:
+            lb.selection_set(0, tk.END)
+            btn_ref[0].config(text="Deselect All")
+    btn = ttk.Button(of_frame, text="Select All", command=_toggle)
+    btn.grid(row=row, column=col, padx=4, pady=2, sticky="w")
+    btn_ref[0] = btn
+
+_sn_btn_ref  = [None]
+_fsx_btn_ref = [None]
+_fsy_btn_ref = [None]
+_make_toggle(of_sn_listbox,  _sn_btn_ref,  4, 1)
+_make_toggle(of_fsx_listbox, _fsx_btn_ref, 4, 3)
+_make_toggle(of_fsy_listbox, _fsy_btn_ref, 4, 5)
+
+# Row 5: view controls
+of_vc_frame = ttk.Frame(of_frame)
+of_vc_frame.grid(row=5, column=0, columnspan=8, sticky="w", padx=0, pady=(6, 0))
+
+ttk.Label(of_vc_frame, text="View:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+of_view_var   = tk.StringVar(value="Diagonal")
+of_view_combo = ttk.Combobox(of_vc_frame, textvariable=of_view_var, width=16, state="readonly")
+of_view_combo['values'] = ["Diagonal", "Row (FS_Y=)", "Col (FS_X=)", "3D"]
+of_view_combo.grid(row=0, column=1, sticky="w", padx=(0, 12))
+of_view_combo.bind("<<ComboboxSelected>>", _update_of_fixed_combo)
+
+ttk.Label(of_vc_frame, text="Fixed FS:").grid(row=0, column=2, sticky="w", padx=(0, 4))
+of_fixed_var   = tk.StringVar()
+of_fixed_combo = ttk.Combobox(of_vc_frame, textvariable=of_fixed_var, width=8)
+of_fixed_combo.grid(row=0, column=3, sticky="w", padx=(0, 16))
+
+ttk.Label(of_vc_frame, text="Min SNs for avg:").grid(row=0, column=4, sticky="w", padx=(0, 4))
+of_min_sn_var = tk.StringVar(value="1")
+of_min_sn_combo = ttk.Combobox(of_vc_frame, textvariable=of_min_sn_var, width=6, state="readonly")
+of_min_sn_combo['values'] = ['1'] + [str(i) for i in range(2, 21)] + ['All']
+of_min_sn_combo.grid(row=0, column=5, sticky="w")
+
+# Row 6: action buttons
+of_btn_frame = ttk.Frame(of_frame)
+of_btn_frame.grid(row=6, column=0, columnspan=8, sticky="w", padx=0, pady=(4, 0))
+ttk.Button(of_btn_frame, text="Make OF Avg", command=make_of_avg).grid(row=0, column=0, padx=4)
+ttk.Button(of_btn_frame, text="Plot OF",     command=plot_of).grid(    row=0, column=1, padx=4)
+
+def _clear_of_avg():
+    global of_avg_global, of_std_global, _of_raw_global
+    of_avg_global  = {}
+    of_std_global  = {}
+    _of_raw_global = {}
+    print("OF average cleared.")
+
+ttk.Button(of_btn_frame, text="Clear OF Avg", command=_clear_of_avg).grid(row=0, column=2, padx=4)
 
 
 # Averaging threshold + tolerance controls in one frame
@@ -1416,6 +2120,7 @@ def _save_inset_config():
         "pdd_inset2":     _inset_dict(show_pdd_inset2_var,     pdd_inset2_xmin,     pdd_inset2_xmax,     pdd_inset2_ymin,     pdd_inset2_ymax,     pdd_inset2_pos_var,     pdd_inset2_x0,     pdd_inset2_y0,     pdd_inset2_w,     pdd_inset2_h),
         "profile_inset3": _inset_dict(show_profile_inset3_var, profile_inset3_xmin, profile_inset3_xmax, profile_inset3_ymin, profile_inset3_ymax, profile_inset3_pos_var, profile_inset3_x0, profile_inset3_y0, profile_inset3_w, profile_inset3_h),
         "pdd_inset3":     _inset_dict(show_pdd_inset3_var,     pdd_inset3_xmin,     pdd_inset3_xmax,     pdd_inset3_ymin,     pdd_inset3_ymax,     pdd_inset3_pos_var,     pdd_inset3_x0,     pdd_inset3_y0,     pdd_inset3_w,     pdd_inset3_h),
+        "of_inset":       _inset_dict(show_of_inset_var,       of_inset_xmin,       of_inset_xmax,       of_inset_ymin,       of_inset_ymax,       of_inset_pos_var,       of_inset_x0,       of_inset_y0,       of_inset_w,       of_inset_h),
     }
     try:
         with open(_CONFIG_PATH, "w") as f:
@@ -1437,6 +2142,7 @@ def _load_inset_config():
     _load_inset_dict(cfg.get("pdd_inset2",     {}), show_pdd_inset2_var,     pdd_inset2_xmin,     pdd_inset2_xmax,     pdd_inset2_ymin,     pdd_inset2_ymax,     pdd_inset2_pos_var,     pdd_inset2_x0,     pdd_inset2_y0,     pdd_inset2_w,     pdd_inset2_h)
     _load_inset_dict(cfg.get("profile_inset3", {}), show_profile_inset3_var, profile_inset3_xmin, profile_inset3_xmax, profile_inset3_ymin, profile_inset3_ymax, profile_inset3_pos_var, profile_inset3_x0, profile_inset3_y0, profile_inset3_w, profile_inset3_h)
     _load_inset_dict(cfg.get("pdd_inset3",     {}), show_pdd_inset3_var,     pdd_inset3_xmin,     pdd_inset3_xmax,     pdd_inset3_ymin,     pdd_inset3_ymax,     pdd_inset3_pos_var,     pdd_inset3_x0,     pdd_inset3_y0,     pdd_inset3_w,     pdd_inset3_h)
+    _load_inset_dict(cfg.get("of_inset",       {}), show_of_inset_var,       of_inset_xmin,       of_inset_xmax,       of_inset_ymin,       of_inset_ymax,       of_inset_pos_var,       of_inset_x0,       of_inset_y0,       of_inset_w,       of_inset_h)
 
 show_profile_inset_var = tk.BooleanVar(value=False)
 ttk.Checkbutton(controls_frame, text="Profile inset x [cm]:", variable=show_profile_inset_var).grid(row=3, column=0, sticky="w", padx=(0, 4))
@@ -1623,6 +2329,42 @@ ttk.Label(controls_frame, text="h:").grid(row=8, column=15, sticky="w", padx=(0,
 pdd_inset3_h = ttk.Entry(controls_frame, width=5)
 pdd_inset3_h.grid(row=8, column=16, sticky="w", padx=(0, 4))
 ttk.Button(controls_frame, text="Save", command=_save_inset_config).grid(row=8, column=17, padx=(4, 0))
+
+# OF inset controls — row 1 of of_vc_frame (created earlier; _INSET_POSITIONS now defined)
+show_of_inset_var = tk.BooleanVar(value=False)
+ttk.Checkbutton(of_vc_frame, text="OF inset x [cm]:", variable=show_of_inset_var).grid(
+    row=1, column=0, sticky="w", padx=(0, 4), pady=(4, 0))
+of_inset_xmin = ttk.Entry(of_vc_frame, width=5)
+of_inset_xmin.grid(row=1, column=1, sticky="w", padx=(0, 3), pady=(4, 0))
+of_inset_xmin.insert(0, "0")
+ttk.Label(of_vc_frame, text="to").grid(row=1, column=2, sticky="w", pady=(4, 0))
+of_inset_xmax = ttk.Entry(of_vc_frame, width=5)
+of_inset_xmax.grid(row=1, column=3, sticky="w", padx=(0, 10), pady=(4, 0))
+of_inset_xmax.insert(0, "5")
+ttk.Label(of_vc_frame, text="y (Scp):").grid(row=1, column=4, sticky="w", padx=(0, 4), pady=(4, 0))
+of_inset_ymin = ttk.Entry(of_vc_frame, width=5)
+of_inset_ymin.grid(row=1, column=5, sticky="w", padx=(0, 3), pady=(4, 0))
+ttk.Label(of_vc_frame, text="to").grid(row=1, column=6, sticky="w", pady=(4, 0))
+of_inset_ymax = ttk.Entry(of_vc_frame, width=5)
+of_inset_ymax.grid(row=1, column=7, sticky="w", padx=(0, 10), pady=(4, 0))
+of_inset_pos_var = tk.StringVar(value="Upper Right")
+ttk.Combobox(of_vc_frame, textvariable=of_inset_pos_var,
+             values=list(_INSET_POSITIONS.keys()), width=12, state="readonly").grid(
+    row=1, column=8, sticky="w", padx=(0, 10), pady=(4, 0))
+ttk.Label(of_vc_frame, text="pos x:").grid(row=1, column=9, sticky="w", padx=(0, 2), pady=(4, 0))
+of_inset_x0 = ttk.Entry(of_vc_frame, width=5)
+of_inset_x0.grid(row=1, column=10, sticky="w", padx=(0, 4), pady=(4, 0))
+ttk.Label(of_vc_frame, text="y:").grid(row=1, column=11, sticky="w", padx=(0, 2), pady=(4, 0))
+of_inset_y0 = ttk.Entry(of_vc_frame, width=5)
+of_inset_y0.grid(row=1, column=12, sticky="w", padx=(0, 4), pady=(4, 0))
+ttk.Label(of_vc_frame, text="w:").grid(row=1, column=13, sticky="w", padx=(0, 2), pady=(4, 0))
+of_inset_w = ttk.Entry(of_vc_frame, width=5)
+of_inset_w.grid(row=1, column=14, sticky="w", padx=(0, 4), pady=(4, 0))
+ttk.Label(of_vc_frame, text="h:").grid(row=1, column=15, sticky="w", padx=(0, 2), pady=(4, 0))
+of_inset_h = ttk.Entry(of_vc_frame, width=5)
+of_inset_h.grid(row=1, column=16, sticky="w", padx=(0, 4), pady=(4, 0))
+ttk.Button(of_vc_frame, text="Save", command=_save_inset_config).grid(
+    row=1, column=17, padx=(4, 0), pady=(4, 0))
 
 ttk.Label(controls_frame, text="Highlight machine:").grid(row=2, column=0, sticky="w", padx=(0, 5))
 highlight_var = tk.StringVar(value="None")

@@ -293,13 +293,30 @@ def _get_ref_pdd10(data_tabs, energy, ssd):
 
 
 def _compute_tmr(pdd_100_df, energy):
-    """TMR(d, r) = PDD(d,r)/100 * (100+d)^2 / (100+dmax)^2."""
-    dmax_val  = DMAX_CM[energy]
-    denom_sq  = (100.0 + dmax_val) ** 2
+    """TMR(d, r) = PDD(d,r)/100 × (100+d)² / (100+dmax)²  — normalized at dmax."""
+    dmax_val = DMAX_CM[energy]
+    denom_sq = (100.0 + dmax_val) ** 2
     tmr = pdd_100_df.copy()
     for d in tmr.index:
         tmr.loc[d] = pdd_100_df.loc[d] / 100.0 * (100.0 + d) ** 2 / denom_sq
     return tmr
+
+
+def _compute_tpr(pdd_100_df, energy):
+    """TPR(d, r) = TMR(d, r) / TMR(10, ref_FS)  — normalized at 10 cm, ref field.
+
+    TPR(10, ref_FS) ≡ 1 by definition, so the isocentric formula simplifies to:
+        MU = D / (DR_90_10 × Scp(FS) × TPR(d, FS) × OAR)
+    """
+    tmr = _compute_tmr(pdd_100_df, energy)
+    if CALIB_DEPTH not in tmr.index:
+        return None
+    fs_cols = tmr.columns.astype(float)
+    ref_col = tmr.columns[int(np.argmin(np.abs(fs_cols - REF_FS)))]
+    tmr_10_ref = float(tmr.loc[CALIB_DEPTH, ref_col])
+    if tmr_10_ref <= 0:
+        return None
+    return tmr / tmr_10_ref
 
 
 def _extract_scp(of_df, energy):
@@ -486,7 +503,7 @@ def _write_pdd_block(ws, label, pdd_df, row):
     return row + 1
 
 
-def _write_tmr_block(ws, tmr_df, row):
+def _write_tmr_block(ws, tmr_df, row, label=None, row_colors=(C_WARN, "FFF8DC")):
     if tmr_df is None or tmr_df.empty:
         return row
 
@@ -494,7 +511,9 @@ def _write_tmr_block(ws, tmr_df, row):
     n_fs    = len(fs_cols)
     total_w = n_fs + 1
 
-    _section_title(ws, row, 1, total_w, "TMR Table  —  derived from 100 SSD PDD:  TMR(d,r) = PDD(d,r)/100 · (100+d)² / (100+dₘₐₓ)²")
+    if label is None:
+        label = "TMR Table  —  derived from 100 SSD PDD:  TMR(d,r) = PDD(d,r)/100 · (100+d)² / (100+dₘₐₓ)²"
+    _section_title(ws, row, 1, total_w, label)
     row += 1
 
     _write(ws, row, 1, "Depth (cm)", fill=_fill(C_HDR),
@@ -506,7 +525,7 @@ def _write_tmr_block(ws, tmr_df, row):
     row += 1
 
     for i, depth in enumerate(tmr_df.index):
-        bg = C_WARN if i % 2 == 0 else "FFF8DC"
+        bg = row_colors[i % len(row_colors)]
         _write(ws, row, 1, depth, fill=_fill(bg),
                font=_font(), align=_align(), border=BORDER_ALL, num_fmt="0.0")
         for c, fs in enumerate(fs_cols, start=2):
@@ -602,7 +621,182 @@ def _write_mu_formulas(ws, energy, row):
     return row
 
 
-def _write_derivation_sheet(wb, log_cb, pdd_ref=None, effective_pion=None):
+def _write_consistency_checks(ws, row, pdd_ref, scp_all):
+    """
+    Two sets of consistency checks, each with three assumptions.
+
+    For each set, assume each of the three calibration points is correct
+    and derive the other two.
+
+      K = (100/110)² × Scp(11.55)   — cross-SSD correction at same depth
+      P = dmax conversion factor     — depends on the set:
+            Set 1: P = PDD_ion / 100  (Pion-corrected water phantom scan)
+            Set 2: P = DR_100,10      (measured point dose used as PDD)
+
+    Assumption 1 (DR_90,10 correct):
+        pred DR_100,10  = DR_90 × K
+        pred DR_100,dmax = DR_90 × K / P
+
+    Assumption 2 (DR_100,10 correct):
+        pred DR_90,10   = DR_100 / K
+        pred DR_100,dmax = DR_100 / P
+
+    Assumption 3 (Cal = 1.000, i.e. DR_100,dmax correct):
+        pred DR_100,10  = P           (= Cal × P = 1 × P)
+        pred DR_90,10   = P / K
+
+    11.55 = 10.5 × 110/100 cm  (field size projected to 100 SSD, 10 cm dose point).
+    Scp approx: Sc(11.55)/Sc(10.5) ≈ 1  →  Sp(11.55) ≈ Scp(11.55).
+    """
+    W = 14
+    C_RES_GOOD = "C6EFCE"
+    C_RES_WARN = "FFEB9C"
+    C_RES_BAD  = "FFC7CE"
+    C_NA       = "F2F2F2"
+
+    def _rc(r):
+        return C_RES_GOOD if abs(r) <= 0.5 else (C_RES_WARN if abs(r) <= 1.0 else C_RES_BAD)
+
+    def _cell(ws_, r, c, val, bg, fmt=None, bold=False):
+        _write(ws_, r, c, val, fill=_fill(bg), font=_font(bold=bold),
+               align=_align(), border=BORDER_ALL, num_fmt=fmt)
+
+    def _na(ws_, r, c):
+        _write(ws_, r, c, "N/A", fill=_fill(C_NA),
+               font=_font(italic=True, size=9), align=_align(), border=BORDER_ALL)
+
+    def _res_cell(ws_, r, c, pred, meas):
+        """Δ = (pred − meas) / meas × 100 %"""
+        if pred is None or not meas:
+            _na(ws_, r, c)
+            return
+        res = (pred - meas) / meas * 100.0
+        _write(ws_, r, c, round(res, 2), fill=_fill(_rc(res)), font=_font(),
+               align=_align(), border=BORDER_ALL, num_fmt="+0.00;-0.00;0.00")
+
+    def _res1_cell(ws_, r, c, pred):
+        """Δ from 1.000 = (pred − 1) × 100 %"""
+        if pred is None:
+            _na(ws_, r, c)
+            return
+        res = (pred - 1.0) * 100.0
+        _write(ws_, r, c, round(res, 2), fill=_fill(_rc(res)), font=_font(),
+               align=_align(), border=BORDER_ALL, num_fmt="+0.00;-0.00;0.00")
+
+    def _write_set(row, set_title, set_bg, use_pion):
+        """Write one complete set: colored title + assumption headers + data rows."""
+
+        # Set title bar
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=W)
+        _write(ws, row, 1, set_title, fill=_fill(set_bg),
+               font=_font(bold=True, color="FFFFFF", size=11),
+               align=_align(h='left'), border=BORDER_ALL)
+        ws.row_dimensions[row].height = 20
+        row += 1
+
+        # Assumption group headers
+        assume_groups = [
+            (1,  2,  "Reference\ndata",                                              C_SEC),
+            (3,  6,  "Assume DR_90,10 correct\n"
+                     "pred DR_100,10 = DR_90×K     pred DR_100,dmax = DR_90×K/P",  "2F5496"),
+            (7,  10, "Assume DR_100,10 correct\n"
+                     "pred DR_90,10 = DR_100/K     pred DR_100,dmax = DR_100/P",   "375623"),
+            (11, 14, "Assume Cal = 1.000\n"
+                     "pred DR_100,10 = P            pred DR_90,10 = P/K",          "7030A0"),
+        ]
+        for c1, c2, lbl, bg in assume_groups:
+            ws.merge_cells(start_row=row, start_column=c1, end_row=row, end_column=c2)
+            _write(ws, row, c1, lbl, fill=_fill(bg),
+                   font=_font(bold=True, color="FFFFFF", size=9),
+                   align=_align(wrap=True), border=BORDER_ALL)
+        ws.row_dimensions[row].height = 36
+        row += 1
+
+        # Column headers
+        hdrs = [
+            "Energy", "Scp\n(11.55)",
+            "Pred\nDR_100,10\n(cGy/MU)", "Δ (%)",
+            "Pred\nDR_100,dmax\n(cGy/MU)", "Δ from\n1.000 (%)",
+            "Pred\nDR_90,10\n(cGy/MU)", "Δ (%)",
+            "Pred\nDR_100,dmax\n(cGy/MU)", "Δ from\n1.000 (%)",
+            "Pred\nDR_100,10\n(cGy/MU)", "Δ (%)",
+            "Pred\nDR_90,10\n(cGy/MU)", "Δ (%)",
+        ]
+        for c, h in enumerate(hdrs, start=1):
+            _write(ws, row, c, h, fill=_fill(C_HDR), font=_font(bold=True, size=9),
+                   align=_align(wrap=True), border=BORDER_ALL)
+        ws.row_dimensions[row].height = 40
+        row += 1
+
+        # Data rows
+        for i, energy in enumerate(ENERGIES):
+            d_90  = DR_90_10_VAL.get(energy)
+            d_100 = DR_100_10_VAL.get(energy)
+
+            scp_ser  = scp_all.get(energy) if scp_all else None
+            scp_1155 = None
+            if scp_ser is not None and not scp_ser.empty:
+                fs_arr  = scp_ser.index.astype(float).values
+                val_arr = scp_ser.values.astype(float)
+                if fs_arr.min() <= 11.55 <= fs_arr.max():
+                    scp_1155 = float(np.interp(11.55, fs_arr, val_arr))
+
+            ref_pair = pdd_ref.get(energy, (None, None)) if pdd_ref else (None, None)
+            pdd_ion  = ref_pair[0]  # % at 100 SSD, 10 cm, Pion-corrected
+
+            K = (100/110)**2 * scp_1155 if scp_1155 else None
+            P = (pdd_ion / 100.0) if use_pion else d_100
+            if use_pion and pdd_ion is None:
+                P = None
+
+            bg = C_WHITE if i % 2 == 0 else C_ALT
+            _cell(ws, row, 1, energy,                                    bg, bold=True)
+            _cell(ws, row, 2, round(scp_1155, 4) if scp_1155 else None, bg, "0.0000")
+
+            # Assumption 1: DR_90,10 correct
+            p1_100  = d_90 * K             if (d_90  and K)              else None
+            p1_dmax = p1_100 / P           if (p1_100 is not None and P) else None
+            _cell(ws, row, 3, round(p1_100,  4) if p1_100  is not None else None, bg, "0.0000") if p1_100  is not None else _na(ws, row, 3)
+            _res_cell(ws, row, 4, p1_100, d_100)
+            _cell(ws, row, 5, round(p1_dmax, 4) if p1_dmax is not None else None, bg, "0.0000") if p1_dmax is not None else _na(ws, row, 5)
+            _res1_cell(ws, row, 6, p1_dmax)
+
+            # Assumption 2: DR_100,10 correct
+            p2_90   = d_100 / K            if (d_100 and K)              else None
+            p2_dmax = d_100 / P            if (d_100 and P)              else None
+            _cell(ws, row, 7, round(p2_90,   4) if p2_90   is not None else None, bg, "0.0000") if p2_90   is not None else _na(ws, row, 7)
+            _res_cell(ws, row, 8, p2_90, d_90)
+            _cell(ws, row, 9, round(p2_dmax, 4) if p2_dmax is not None else None, bg, "0.0000") if p2_dmax is not None else _na(ws, row, 9)
+            _res1_cell(ws, row, 10, p2_dmax)
+
+            # Assumption 3: Cal = 1.000
+            p3_100 = P                     if P                          else None
+            p3_90  = P / K                 if (P and K)                  else None
+            _cell(ws, row, 11, round(p3_100, 4) if p3_100 is not None else None, bg, "0.0000") if p3_100 is not None else _na(ws, row, 11)
+            _res_cell(ws, row, 12, p3_100, d_100)
+            _cell(ws, row, 13, round(p3_90,  4) if p3_90  is not None else None, bg, "0.0000") if p3_90  is not None else _na(ws, row, 13)
+            _res_cell(ws, row, 14, p3_90, d_90)
+
+            row += 1
+
+        return row + 1
+
+    _section_title(ws, row, 1, W, "Consistency Checks")
+    row += 1
+
+    row = _write_set(row,
+                     "Set 1 — Pion-corrected PDD     "
+                     "P = PDD_ion / 100     K = (100/110)² × Scp(11.55)",
+                     "1F3864", use_pion=True)
+    row = _write_set(row,
+                     "Set 2 — DR_100,10 as PDD     "
+                     "P = DR_100,10     K = (100/110)² × Scp(11.55)",
+                     "4C1130", use_pion=False)
+
+    return row
+
+
+def _write_derivation_sheet(wb, log_cb, pdd_ref=None, effective_pion=None, scp_all=None):
     ws = wb.create_sheet(title="Derivation", index=0)
     W  = 11  # total columns
 
@@ -689,123 +883,8 @@ def _write_derivation_sheet(wb, log_cb, pdd_ref=None, effective_pion=None):
                  "DR_100_10 × 100",   bold=False)
     row = blank(row)
 
-    # ── Consistency table ─────────────────────────────────────────────────────
-    _section_title(ws, row, 1, W, "Consistency Verification")
-    row += 1
-
-    # Sub-header row — colour-coded groups
-    C_GRP_REF  = "2F5496"   # dark blue  — reference values
-    C_GRP_PDD  = "375623"   # dark green — PDD from scan
-    C_GRP_DER  = "7030A0"   # purple     — derived calibration
-    C_GRP_RES  = "843C0C"   # dark amber — residuals
-    sub_groups = [
-        (1,  2,  "",                                  C_SEC),
-        (3,  5,  "Reference conditions  (measured)",  C_GRP_REF),
-        (6,  7,  "PDD at 10 cm, ref field\n(water phantom scan — independent of DR)", C_GRP_PDD),
-        (8,  9,  "Calibration derived back from DR\n(should = 1.0000 cGy/MU)",        C_GRP_DER),
-        (10, 11, "Residual from 1.0000\n(%)",         C_GRP_RES),
-    ]
-    for c1, c2, label, bg_hex in sub_groups:
-        ws.merge_cells(start_row=row, start_column=c1, end_row=row, end_column=c2)
-        _write(ws, row, c1, label,
-               fill=_fill(bg_hex), font=_font(bold=True, color="FFFFFF", size=9),
-               align=_align(wrap=True), border=BORDER_ALL)
-    ws.row_dimensions[row].height = 32
-    row += 1
-
-    hdrs = [
-        "Energy",
-        "dmax\n(cm)",
-        "Cal\n1.0000 cGy/MU\n100SSD, dmax",
-        "DR_100_10\nmeasured\n[cGy/MU]",
-        "DR_90_10\nmeasured\n[cGy/MU]",
-        "PDD_100\n[%]",
-        "PDD_90\n[%]",
-        "Cal from\nDR_100_10\n= DR×100 / PDD",
-        "Cal from\nDR_90_10\n= DR×100 / (PDD×ISF)",
-        "Δ 100SSD\n(%)",
-        "Δ 90SSD\n(%)",
-    ]
-    for c, h in enumerate(hdrs, start=1):
-        _write(ws, row, c, h, fill=_fill(C_HDR), font=_font(bold=True, size=9),
-               align=_align(wrap=True), border=BORDER_ALL)
-    ws.row_dimensions[row].height = 48
-    row += 1
-
-    C_BACKCALC = "FFF2CC"   # yellow  — PDD back-calculated (circular, not independent)
-    C_RES_GOOD = "C6EFCE"   # green   — |residual| ≤ 0.5 %
-    C_RES_WARN = "FFEB9C"   # amber   — 0.5 % < |residual| ≤ 1.0 %
-    C_RES_BAD  = "FFC7CE"   # red     — |residual| > 1.0 %
-
-    def _res_color(r):
-        return C_RES_GOOD if abs(r) <= 0.5 else (C_RES_WARN if abs(r) <= 1.0 else C_RES_BAD)
-
-    for i, energy in enumerate(ENERGIES):
-        dmax  = DMAX_CM[energy]
-        dr100 = DR_100_10_VAL[energy]
-        dr90  = DR_90_10_VAL[energy]
-        # ISF: DR_90_10 = Cal × PDD_90/100 × (100+dmax)²/(90+dmax)²
-        isf = (100.0 + dmax)**2 / (90.0 + dmax)**2
-
-        # PDD at 10 cm from water phantom scan (independent of DR measurements)
-        ref_pair   = pdd_ref.get(energy, (None, None)) if pdd_ref else (None, None)
-        p100_scan  = ref_pair[0]
-        p90_scan   = ref_pair[1]
-        p100_bc    = p100_scan is None   # True → back-calculated, check is circular
-        p90_bc     = p90_scan  is None
-        p100 = p100_scan if p100_scan is not None else dr100 * 100.0
-        p90  = p90_scan  if p90_scan  is not None else dr90  * 100.0 / isf
-
-        # Back-derive calibration from each measured DR via the scan PDD
-        cal_from_100 = dr100 * 100.0 / p100
-        cal_from_90  = dr90  * 100.0 / (p90 * isf)
-        res100 = (cal_from_100 - 1.0) * 100.0
-        res90  = (cal_from_90  - 1.0) * 100.0
-
-        bg = C_WHITE if i % 2 == 0 else C_ALT
-        p100_bg = C_BACKCALC if p100_bc else bg
-        p90_bg  = C_BACKCALC if p90_bc  else bg
-        d100_bg = C_BACKCALC if p100_bc else "DEEAF1"
-        d90_bg  = C_BACKCALC if p90_bc  else "DEEAF1"
-        r100_bg = C_BACKCALC if p100_bc else _res_color(res100)
-        r90_bg  = C_BACKCALC if p90_bc  else _res_color(res90)
-
-        row_data = [
-            (energy,                None,      bg),
-            (dmax,                  "0.0",     bg),
-            (1.0000,                "0.0000",  bg),
-            (dr100,                 "0.0000",  bg),
-            (dr90,                  "0.0000",  bg),
-            (round(p100, 4),        "0.0000",  p100_bg),
-            (round(p90,  4),        "0.0000",  p90_bg),
-            (round(cal_from_100,4), "0.0000",  d100_bg),
-            (round(cal_from_90, 4), "0.0000",  d90_bg),
-            (round(res100, 3),      "0.000",   r100_bg),
-            (round(res90,  3),      "0.000",   r90_bg),
-        ]
-        for c, (v, fmt, cell_bg) in enumerate(row_data, start=1):
-            _write(ws, row, c, v, fill=_fill(cell_bg), font=_font(),
-                   align=_align(), border=BORDER_ALL, num_fmt=fmt)
-        row += 1
-
-    row += 1
-    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=W)
-    _write(ws, row, 1,
-           "PDD values in cols 6–7 come from water phantom scans — independent of the ion chamber DR "
-           "measurements in cols 4–5. Cols 8–9 derive the assumed calibration back from each measured DR: "
-           "if DR and PDD are both correct, both return exactly 1.0000 cGy/MU. "
-           "Residual ≤ 0.5 % (green) = excellent; ≤ 1.0 % (amber) = acceptable; > 1.0 % (red) = investigate.\n"
-           "Expected systematic offset: if the PDD scans were NOT corrected for Pion depth dependence, "
-           "the scan overestimates PDD(10 cm) because the normalization point (dmax) has higher dose rate → "
-           "larger Pion. This makes the back-derived Cal slightly < 1.000 (small NEGATIVE residual, ~−0.3 % for X, "
-           "~−0.5 % or more for FFF). A residual in this range is expected physics, not a measurement error. "
-           "Yellow cells indicate PDD was back-calculated from DR (scan data unavailable) — "
-           "that row's check is circular and proves nothing.",
-           fill=_fill(C_WHITE), font=_font(italic=True, size=9),
-           align=_align(h='left', wrap=True), border=BORDER_ALL)
-    ws.row_dimensions[row].height = 48
-    row += 1
-
+    # ── Consistency checks ────────────────────────────────────────────────────
+    row = _write_consistency_checks(ws, row, pdd_ref, scp_all)
     row = blank(row)
 
     # ── MU Formulas ───────────────────────────────────────────────────────────
@@ -865,14 +944,14 @@ def _write_derivation_sheet(wb, log_cb, pdd_ref=None, effective_pion=None):
     row = blank(row)
 
     # ── Column widths ──────────────────────────────────────────────────────────
-    col_widths = [24, 8, 13, 13, 13, 15, 15, 16, 16, 11, 11]
+    col_widths = [14, 10, 12, 8, 12, 10, 12, 8, 12, 10, 12, 8, 12, 8]
     for col_idx, w in enumerate(col_widths, start=1):
         ws.column_dimensions[get_column_letter(col_idx)].width = w
 
     log_cb("  Derivation sheet: done")
 
 
-def _append_to_data_sheet(wb, energy, pdd_90, pdd_100, tmr, scp, oar_df):
+def _append_to_data_sheet(wb, energy, pdd_90, pdd_100, tmr, tpr, scp, oar_df):
     """Write machine-readable data for this energy into the hidden _Data sheet."""
     if '_Data' not in wb.sheetnames:
         ws = wb.create_sheet(title='_Data')
@@ -893,7 +972,7 @@ def _append_to_data_sheet(wb, energy, pdd_90, pdd_100, tmr, scp, oar_df):
         for fs_val in scp.index:
             ws.append(['SCP', energy, float(fs_val), None, float(scp[fs_val])])
 
-    for tag, df_obj in [('PDD90', pdd_90), ('PDD100', pdd_100), ('TMR', tmr)]:
+    for tag, df_obj in [('PDD90', pdd_90), ('PDD100', pdd_100), ('TMR', tmr), ('TPR', tpr)]:
         if df_obj is None:
             continue
         for depth in df_obj.index:
@@ -917,6 +996,7 @@ def _build_energy_sheet(wb, energy, data_tabs, of_df, log_cb):
     pdd_90  = _extract_pdd(ssd_90_df,  energy,  90, log_cb) if ssd_90_df  is not None else None
     pdd_100 = _extract_pdd(ssd_100_df, energy, 100, log_cb) if ssd_100_df is not None else None
     tmr     = _compute_tmr(pdd_100, energy) if pdd_100 is not None else None
+    tpr     = _compute_tpr(pdd_100, energy) if pdd_100 is not None else None
     scp     = _extract_scp(of_df, energy)
     oar_df, largest_fs = _extract_oar(ssd_90_df, energy) if ssd_90_df is not None else (None, None)
 
@@ -934,9 +1014,13 @@ def _build_energy_sheet(wb, energy, data_tabs, of_df, log_cb):
     row = _write_pdd_block(ws, "PDD Table — 90 SSD  (normalized to 100% at dmax)", pdd_90, row)
     row = _write_pdd_block(ws, "PDD Table — 100 SSD  (normalized to 100% at dmax)", pdd_100, row)
     row = _write_tmr_block(ws, tmr, row)
+    row = _write_tmr_block(ws, tpr, row,
+                           label="TPR Table  —  normalized at 10 cm, ref field:  "
+                                 "TPR(d,r) = TMR(d,r) / TMR(10,ref)   [TPR(10,ref) ≡ 1]",
+                           row_colors=("D9EAD3", "EAF4E5"))
     row = _write_oar_block(ws, oar_df, largest_fs, row)
     _write_mu_formulas(ws, energy, row)
-    _append_to_data_sheet(wb, energy, pdd_90, pdd_100, tmr, scp, oar_df)
+    _append_to_data_sheet(wb, energy, pdd_90, pdd_100, tmr, tpr, scp, oar_df)
 
     # --- Column widths ---
     ws.column_dimensions['A'].width = 14
@@ -1015,7 +1099,8 @@ def build_workbook(alldata_path, log_cb):
             pdd_ref[energy] = (p100, p90)
             log_cb(f"  PDD ref {energy}: 100SSD={p100:.4f}%" + (f", 90SSD={p90:.4f}%" if p90 else ", 90SSD=N/A"))
 
-    _write_derivation_sheet(wb, log_cb, pdd_ref, effective_pion)
+    scp_all = {e: _extract_scp(of_df, e) for e in ENERGIES}
+    _write_derivation_sheet(wb, log_cb, pdd_ref, effective_pion, scp_all)
 
     for energy in energies_found:
         _build_energy_sheet(wb, energy, data_tabs, of_df, log_cb)
